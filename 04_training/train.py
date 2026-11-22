@@ -8,11 +8,16 @@ Same generator (SRResNet + fine-grid DEM) for every variant; only the loss/const
   gan_soft_l<L>  : --adv 0.005 --lam L        MSE + adversarial + lam * L_physics
   gan_hard       : --adv 0.005 --hard         MSE + adversarial + conservation layer
 
+--up shuffle (default, original runs) uses sub-pixel convolution (PixelShuffle), which left a
+5-pixel lattice artefact in the adversarially trained models. --up resize uses nearest-neighbour
+upsampling + 3x3 conv instead. Name resize runs with an _rs suffix (e.g. gan_hard_rs).
+
 Losses are in normalised log1p space (stable for zero-inflated rain). L_physics is the mean
 |log1p(block-mean(pred)) - log1p(coarse input)| over land blocks, with block means taken in mm/day.
 --hard rescales each 5x5 block multiplicatively so its (land) mean equals the coarse input exactly.
+Validation and checkpoints use an EMA copy of the generator (with warm-up, see below).
 
-Colab:  python train.py --variant gan_hard --adv 0.005 --hard
+Colab:  python train.py --variant gan_hard_rs --adv 0.005 --hard --up resize
 Smoke test (Mac): python train.py --variant smoke --iters 50 --data ../02_preprocessing/data/processed \
                   --ckpt ./ckpt_smoke --code ../common     (PYTORCH_ENABLE_MPS_FALLBACK=1 if MPS complains)
 """
@@ -33,6 +38,7 @@ ap.add_argument("--variant", required=True)
 ap.add_argument("--adv", type=float, default=0.0)
 ap.add_argument("--lam", type=float, default=0.0)
 ap.add_argument("--hard", action="store_true")
+ap.add_argument("--up", default="shuffle", choices=["shuffle", "resize"])
 ap.add_argument("--iters", type=int, default=20000)
 ap.add_argument("--bs", type=int, default=32)
 ap.add_argument("--seed", type=int, default=0)
@@ -96,7 +102,10 @@ class G(nn.Module):
         super().__init__()
         s.head = nn.Conv2d(2, c, 3, padding=1)
         s.body = nn.Sequential(*[Res(c) for _ in range(n)])
-        s.up = nn.Sequential(nn.Conv2d(c, c * F5 * F5, 3, padding=1), nn.PixelShuffle(F5), nn.PReLU())
+        if a.up == "resize":
+            s.up = nn.Sequential(nn.Upsample(scale_factor=F5, mode="nearest"), nn.Conv2d(c, c, 3, padding=1), nn.PReLU())
+        else:
+            s.up = nn.Sequential(nn.Conv2d(c, c * F5 * F5, 3, padding=1), nn.PixelShuffle(F5), nn.PReLU())
         s.tail = nn.Sequential(nn.Conv2d(c + 1, c, 3, padding=1), nn.PReLU(), nn.Conv2d(c, 1, 3, padding=1))
 
     def forward(s, xc, dem_f):
@@ -152,6 +161,7 @@ def batch():
 
 @torch.no_grad()
 def validate(g):
+    was_training = g.training
     g.eval()
     days = np.arange(v0, v1, 4)
     out = []
@@ -160,7 +170,7 @@ def validate(g):
         n = len(dd)
         ex = lambda t: t[None, None].expand(n, -1, -1, -1)  # noqa: E731
         out.append(generate(g, coarse[dd][:, None], ex(dem_c), ex(dem_n), ex(mask), a.hard)[:, 0].cpu().numpy())
-    g.train()
+    g.train(was_training)
     dd = torch.as_tensor(days, device=dev)
     return evaluate(np.concatenate(out), chirps[dd].cpu().numpy(), coarse[dd].cpu().numpy(), mask_np)
 
@@ -186,8 +196,10 @@ for it in range(1, a.iters + 1):
     mse, phys = losses(mm, tgt, cm, m)
     loss = mse + a.lam * phys
     if a.adv > 0:
-        zp, zt, cond = norm(mm), norm(tgt), Fn.interpolate(norm(cm), scale_factor=F5, mode="nearest")
-        lo = bce(d(zt, cond), torch.ones_like(d(zt, cond))) + bce(d(zp.detach(), cond), torch.zeros_like(d(zt, cond)))
+        zp, zt = norm(mm), norm(tgt)
+        cond = Fn.interpolate(norm(cm), scale_factor=F5, mode="nearest")
+        real, fake = d(zt, cond), d(zp.detach(), cond)
+        lo = bce(real, torch.ones_like(real)) + bce(fake, torch.zeros_like(fake))
         od.zero_grad()
         lo.backward()
         od.step()
@@ -200,8 +212,11 @@ for it in range(1, a.iters + 1):
     if a.adv > 0:
         sd_.step()
     with torch.no_grad():
+        # EMA warm-up: early on the average must not be dominated by the random initial weights.
+        # Reaches the full decay (--ema) after ~9000 iterations; identical to a plain EMA by the end.
+        decay = min(a.ema, (1 + it) / (10 + it))
         for pe, p in zip(ge.parameters(), g.parameters()):
-            pe.lerp_(p, 1 - a.ema)
+            pe.lerp_(p, 1 - decay)
 
     if it % 500 == 0:
         print(f"it {it} mse {mse.item():.4f} phys {phys.item():.4f} ({time.time() - t0:.0f}s)")
