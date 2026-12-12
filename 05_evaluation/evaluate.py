@@ -28,7 +28,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--ckpt", default="checkpoints")
 ap.add_argument("--data", default="../02_preprocessing/data/processed")
 ap.add_argument("--split", default="test")
+ap.add_argument("--tag", default="")  # suffix for output files, e.g. v1 / v2
 a = ap.parse_args()
+sfx = f"_{a.tag}" if a.tag else ""
 sys.path.insert(0, str(Path("../common").resolve()))
 from metrics import evaluate  # noqa: E402
 
@@ -184,7 +186,7 @@ for name, pred in preds.items():
         results[name][tag] = r
 Path("results").mkdir(exist_ok=True)
 Path("figures").mkdir(exist_ok=True)
-Path(f"results/{a.split}_results.json").write_text(json.dumps(results, indent=2))
+Path(f"results/{a.split}_results{sfx}.json").write_text(json.dumps(results, indent=2))
 
 cols = ["rmse", "mae", "conservation", "p99_bias_pct", "wet_freq_ratio", "subcoarse_power", "grad_ratio", "lattice_ratio", "edge_ratio"]
 for tag in ("all_days", "jjas"):
@@ -211,7 +213,7 @@ for ax in axs.ravel()[len(panels):]:
     ax.axis("off")
 fig.colorbar(im, ax=axs, shrink=0.7, label="mm/day")
 fig.suptitle(f"Test day {days[k]} (latest.pt for learned models)", fontsize=10)
-fig.savefig("figures/maps.png", dpi=150, bbox_inches="tight")
+fig.savefig(f"figures/maps{sfx}.png", dpi=150, bbox_inches="tight")
 plt.close(fig)
 
 # 2) radial power spectra
@@ -228,7 +230,7 @@ ax.yaxis.set_minor_formatter(plt.NullFormatter())
 ax.set_xlabel("radial frequency (cycles / 0.05 deg pixel)")
 ax.set_ylabel("power")
 ax.legend(fontsize=7)
-fig.savefig("figures/spectrum.png", dpi=150, bbox_inches="tight")
+fig.savefig(f"figures/spectrum{sfx}.png", dpi=150, bbox_inches="tight")
 plt.close(fig)
 
 # 3) trade-off: pixel error vs texture, annotated with conservation
@@ -241,6 +243,6 @@ for n in primary:
 ax.axhline(1.0, color="grey", ls="--", lw=0.8)
 ax.set_xlabel("RMSE (mm/day)")
 ax.set_ylabel("sub-coarse power ratio (1 = truth)")
-fig.savefig("figures/tradeoff.png", dpi=150, bbox_inches="tight")
+fig.savefig(f"figures/tradeoff{sfx}.png", dpi=150, bbox_inches="tight")
 plt.close(fig)
 print("\nsaved results and figures")
